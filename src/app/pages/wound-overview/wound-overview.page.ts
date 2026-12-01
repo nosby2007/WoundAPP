@@ -7,6 +7,7 @@ import { AssessmentsService, MobileAssessment } from '../../services/assessments
 import { bodyProfileFromPatientGender, BodyProfile, WoundAnatomyPosition, WoundMapMarker } from '../../shared/wound-anatomy';
 import { WoundBodyMapComponent } from '../../shared/wound-body-map.component';
 import { groupAssessmentsByWound, resolveWoundId } from '../../shared/wound-identity';
+import { WoundRecordLike, isLatestWoundResolved } from '../../shared/wound-resolution';
 import { percentChange, trendPolyline, woundTrend } from '../../shared/wound-trend';
 
 @Component({
@@ -35,8 +36,13 @@ export class WoundOverviewPage {
   readonly saving = signal(false);
   readonly notice = signal('');
 
+  readonly woundRecords = signal<Record<string, WoundRecordLike>>({});
   readonly allWoundGroups = computed(() => groupAssessmentsByWound(this.assessments()));
-  readonly woundGroups = computed(() => this.allWoundGroups().filter(group => group.latest.woundLifecycleStatus !== 'archived'));
+  private readonly isResolved = (group: { woundId: string; latest: MobileAssessment }) =>
+    isLatestWoundResolved(group.latest, resolveWoundId(group.latest) || group.woundId, this.woundRecords());
+  // Resolved wounds leave the active list and the body map until they are reopened.
+  readonly woundGroups = computed(() => this.allWoundGroups().filter(group => group.latest.woundLifecycleStatus !== 'archived' && !this.isResolved(group)));
+  readonly resolvedWoundGroups = computed(() => this.allWoundGroups().filter(group => group.latest.woundLifecycleStatus !== 'archived' && this.isResolved(group)));
   readonly archivedWoundGroups = computed(() => this.allWoundGroups().filter(group => group.latest.woundLifecycleStatus === 'archived'));
   readonly latestWounds = computed(() => this.woundGroups().map(group => group.latest));
   readonly markers = computed<WoundMapMarker[]>(() => this.latestWounds()
@@ -73,6 +79,10 @@ export class WoundOverviewPage {
         this.patientName.set(patient.name);
         this.patientProfile.set(bodyProfileFromPatientGender(patient.gender));
       }
+    });
+    this.assessmentsService.listWoundRecords(this.patientId).subscribe({
+      next: records => this.woundRecords.set(records),
+      error: err => console.warn('[WoundOverview] wound records unavailable', err),
     });
     this.assessmentsService.listForPatient(this.patientId).subscribe({
       next: list => {
@@ -135,6 +145,23 @@ export class WoundOverviewPage {
       this.notice.set('Wound reactivated and restored to the body map.');
     } catch {
       this.notice.set('The wound could not be reactivated. Please retry.');
+    } finally {
+      this.saving.set(false);
+    }
+  }
+  async reopenResolved(wound: MobileAssessment): Promise<void> {
+    const woundId = resolveWoundId(wound);
+    if (!woundId || this.saving()) return;
+    const reason = window.prompt('Why is this resolved wound being reopened? (recurrence, reopened wound…)');
+    if (reason === null) return;
+    this.saving.set(true);
+    this.notice.set('');
+    try {
+      await this.assessmentsService.reopenResolvedWound(this.patientId, woundId, reason);
+      this.selectedWoundId.set(woundId);
+      this.notice.set('Wound reopened and restored to the body map. It can be reevaluated now.');
+    } catch (error: any) {
+      this.notice.set(error?.message || 'The wound could not be reopened. Please retry.');
     } finally {
       this.saving.set(false);
     }

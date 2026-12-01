@@ -57,6 +57,15 @@
         <p class="chart-note">Charts display only recorded numeric measurements. Missing values are not converted to zero.</p>
       </section>
 
+      <section class="panel archive-panel" *ngIf="resolvedWoundGroups().length">
+        <div class="panel-head"><div><p class="eyebrow dark">RESOLVED</p><h2>Resolved wounds</h2></div><span>{{ resolvedWoundGroups().length }}</span></div>
+        <p class="chart-note">Off the body map and the active list. Reopen a wound (recurrence or reopened wound) before a new reevaluation.</p>
+        <div class="archive-row" *ngFor="let group of resolvedWoundGroups()">
+          <div><strong>{{ group.latest.location || 'Location not recorded' }}</strong><small>{{ group.latest.type || 'Wound' }} · {{ group.assessmentCount }} assessment{{ group.assessmentCount === 1 ? '' : 's' }}</small></div>
+          <ion-button size="small" fill="outline" [disabled]="saving()" (click)="reopenResolved(group.latest)">Reopen wound</ion-button>
+        </div>
+      </section>
+
       <section class="panel archive-panel" *ngIf="archivedWoundGroups().length">
         <div class="panel-head"><div><p class="eyebrow dark">ARCHIVE</p><h2>Archived wounds</h2></div><span>{{ archivedWoundGroups().length }}</span></div>
         <div class="archive-row" *ngFor="let group of archivedWoundGroups()">
