@@ -27,6 +27,7 @@ import { normalizeFieldRole } from './field-role-policy.service';
 import { ClinicalVisitLink, matchesClinicalVisitLink } from '../shared/clinical-visit-link';
 import { normalizeWoundAnatomy, WoundAnatomyPosition } from '../shared/wound-anatomy';
 import { localIsoDate } from '../shared/place-of-service';
+import { RESOLVED_WOUND_MESSAGE, WoundRecordLike, clinicalStatusForProgress, isWoundResolved } from '../shared/wound-resolution';
 
 export interface FieldAssessmentContext {
   appointmentId?: string | null;
@@ -106,6 +107,61 @@ export class AssessmentsService {
         measurements: this.mobileMeasurements(d.measurements),
       })))
     );
+  }
+
+  /** Wound records by id: their clinicalStatus / reopenedAt decide what is resolved. */
+  listWoundRecords(patientId: string): Observable<Record<string, WoundRecordLike>> {
+    return collectionData(collection(this.firestore, `patients/${patientId}/wounds`), { idField: 'id' }).pipe(
+      map((docs: any[]) => Object.fromEntries(docs.map((d) => [d.id, { clinicalStatus: d.clinicalStatus ?? null, reopenedAt: d.reopenedAt ?? null }]))),
+    );
+  }
+
+  /** Same rule as JADE-SHOP and the Firestore rules: refuse a reevaluation of a resolved wound. */
+  async assertWoundAcceptsReevaluation(patientId: string, woundId: string): Promise<void> {
+    const [woundSnap, latest] = await Promise.all([
+      getDoc(doc(this.firestore, `patients/${patientId}/wounds/${woundId}`)),
+      this.getLatestRawForWound(patientId, woundId),
+    ]);
+    const wound = woundSnap.exists() ? (woundSnap.data() as WoundRecordLike) : null;
+    if (isWoundResolved(latest ? { progressStatus: latest.progress?.status ?? latest.status, assessedAt: latest.assessedAt ?? latest.createdAt } : null, wound)) {
+      throw new Error(RESOLVED_WOUND_MESSAGE);
+    }
+  }
+
+  /**
+   * Explicit reactivation of a resolved wound (recurrence or reopened wound), as in
+   * JADE-SHOP. Only after this may a new reevaluation be documented on it.
+   */
+  async reopenResolvedWound(patientId: string, woundId: string, reason: string): Promise<void> {
+    const actor = await this.clinicalIdentity.requireCurrentIdentity();
+    const text = (reason || '').trim().slice(0, 500);
+    if (text.length < 5) throw new Error('Enter a reopening reason of at least 5 characters.');
+    const woundRef = doc(this.firestore, `patients/${patientId}/wounds/${woundId}`);
+    const woundSnap = await getDoc(woundRef);
+    const now = serverTimestamp();
+    const updatedBy = { uid: actor.uid, displayName: actor.displayName, role: actor.role, credentials: actor.credentials ?? null, npi: actor.npi ?? null };
+    const reopen = { clinicalStatus: 'active', reopenedAt: now, reopenedByUid: actor.uid, reopenReason: text, updatedAt: now, updatedBy };
+    if (woundSnap.exists()) {
+      const wound = woundSnap.data() as any;
+      const workflow = wound.workflow ? {
+        ...wound.workflow,
+        state: 'in_progress',
+        history: [...(wound.workflow.history ?? []), {
+          fromState: wound.workflow.state ?? 'created', toState: 'in_progress', occurredAt: new Date(), actor: updatedBy,
+          comment: `Resolved wound reopened: ${text}`,
+        }],
+      } : null;
+      await updateDoc(woundRef, { ...reopen, ...(workflow ? { workflow } : {}) });
+    } else {
+      // Legacy wound documented before wound records existed.
+      const patient = (await getDoc(doc(this.firestore, `patients/${patientId}`))).data() as any;
+      await setDoc(woundRef, {
+        orgId: patient?.orgId ?? patient?.orgID ?? actor.orgId,
+        facilityId: patient?.facilityId ?? patient?.primaryFacilityId ?? null,
+        patientId, ...reopen, createdAt: now, createdBy: updatedBy,
+      }, { merge: true });
+    }
+    await this.audit.record({ action: 'wound_reopened', patientId, entityType: 'wound', entityId: woundId, metadata: { reason: text } }).catch(() => {});
   }
 
   getPatient(patientId: string): Observable<{ name: string; gender: string | null } | null> {
@@ -273,6 +329,16 @@ export class AssessmentsService {
     const assessmentRef = doc(this.firestore, `patients/${patientId}/woundAssessments/${id}`);
     const woundId = String(payload.woundId || id);
     const now = serverTimestamp();
+    const clinicalStatus = clinicalStatusForProgress(payload.progress?.status);
+    // A resolved wound is reopened first (recurrence); the rules refuse it too.
+    if (!fieldContext.newWound && woundId !== id) {
+      await this.assertWoundAcceptsReevaluation(patientId, woundId);
+      const woundRef = doc(this.firestore, `patients/${patientId}/wounds/${woundId}`);
+      if ((await getDoc(woundRef)).exists()) {
+        // Keep the wound record in step, as JADE does: its clinicalStatus gates the next reevaluation.
+        batch.set(woundRef, { clinicalStatus, latestAssessmentId: id, latestAssessedAt: payload.assessedAt ?? now, updatedAt: now }, { merge: true });
+      }
+    }
     // Carry billing attribution from the canonical encounter only; never infer clinical responsibility.
     let scheduledBilling: any = {};
     if (fieldContext.fieldEncounterVisitId) {
@@ -318,6 +384,7 @@ export class AssessmentsService {
         acquired: payload.describe?.acquired || null,
         location: payload.describe?.location || null,
         anatomy: payload.describe?.anatomy || null,
+        clinicalStatus,
         firstAssessmentId: id,
         latestAssessmentId: id,
         latestAssessedAt: payload.assessedAt ?? now,
@@ -531,6 +598,21 @@ export class AssessmentsService {
   async update(patientId: string, id: string, data: any): Promise<void> {
     const refDoc = doc(this.firestore, `patients/${patientId}/woundAssessments/${id}`);
     await updateDoc(refDoc, data);
+    // Editing the wound's latest assessment can resolve (or un-resolve) it: keep the
+    // wound record's clinicalStatus in step, as JADE does.
+    const status = data?.progress?.status ?? data?.['progress.status'];
+    if (status) {
+      try {
+        const saved = (await getDoc(refDoc)).data() as any;
+        const woundRef = doc(this.firestore, `patients/${patientId}/wounds/${saved?.woundId || id}`);
+        const wound = await getDoc(woundRef);
+        if (wound.exists() && ((wound.data() as any).latestAssessmentId ?? saved?.woundId ?? id) === id) {
+          await updateDoc(woundRef, { clinicalStatus: clinicalStatusForProgress(status), updatedAt: serverTimestamp() });
+        }
+      } catch (error) {
+        console.warn('[AssessmentsService] wound clinical status not synced', error);
+      }
+    }
     // Same boundary as createWithId: the edit has committed, so an audit
     // transport failure must not tell the clinician it was not saved.
     try {

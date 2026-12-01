@@ -241,6 +241,23 @@
         </div>
       </ion-item>
     </ion-list>
+
+    <section class="resolved-wounds" *ngIf="!loading() && !errorMsg() && resolvedWounds().length">
+      <h2>Resolved wounds</h2>
+      <p>Resolved wounds are off the active list and the body map. Reopen one (recurrence or reopened wound) before documenting a new reevaluation.</p>
+      <ion-list>
+        <ion-item *ngFor="let a of resolvedWounds()" class="assessment-item resolved">
+          <ion-label>
+            <h2 class="assessment-title">{{ a.type || 'Wound' }}</h2>
+            <p class="assessment-sub">{{ a.location || 'Location N/A' }}<span *ngIf="a.assessedAt"> · resolved {{ a.assessedAt | date: 'MM/dd/yyyy' }}</span> · {{ a.assessmentCount }} assessment{{ a.assessmentCount === 1 ? '' : 's' }}</p>
+          </ion-label>
+          <div class="actions" slot="end">
+            <ion-button size="small" fill="clear" (click)="openWoundHistory(a)" aria-label="Open this wound history"><ion-icon slot="icon-only" name="time-outline"></ion-icon></ion-button>
+            <ion-button size="small" fill="outline" [disabled]="!!reopening()" (click)="reopenWound(a)">Reopen</ion-button>
+          </div>
+        </ion-item>
+      </ion-list>
+    </section>
   </div>
 </ion-content>
 

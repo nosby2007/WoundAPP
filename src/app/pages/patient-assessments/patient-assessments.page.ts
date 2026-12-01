@@ -60,6 +60,8 @@ import {
   MobileAssessment,
 } from '../../services/assessments.service';
 import { groupAssessmentsByWound, resolveWoundId } from '../../shared/wound-identity';
+import { RESOLVED_WOUND_MESSAGE, WoundRecordLike, isLatestWoundResolved } from '../../shared/wound-resolution';
+import { Subscription } from 'rxjs';
 import { matchesClinicalVisitLink } from '../../shared/clinical-visit-link';
 import { FieldVisit, VisitService } from '../../services/visit.service';
 import { FieldWorkService } from '../../services/field-work.service';
@@ -161,6 +163,7 @@ export class PatientAssessmentsPage implements OnInit {
   openVisit = signal<FieldVisit | null>(null);
   evvBusy = signal(false);
   evvMessage = signal<string>('');
+  private woundRecordsSub?: Subscription;
   evvCompleted = signal(false);
   evvBusySince = 0;
 
@@ -429,11 +432,20 @@ export class PatientAssessmentsPage implements OnInit {
    *
    * Grouped by the same rule the web registry uses, so the two agree.
    */
-  wounds = computed(() =>
+  /** Wound records: clinicalStatus / reopenedAt decide which wounds are resolved. */
+  woundRecords = signal<Record<string, WoundRecordLike>>({});
+
+  private currentGroups = computed(() =>
     groupAssessmentsByWound(this.assessments()).filter(group => group.latest.woundLifecycleStatus !== 'archived').map((group) => ({
       ...group.latest,
       assessmentCount: group.assessmentCount,
+      resolved: isLatestWoundResolved(group.latest, resolveWoundId(group.latest), this.woundRecords()),
     })));
+
+  /** Active wounds only: a resolved wound leaves this list until it is reopened. */
+  wounds = computed(() => this.currentGroups().filter(w => !w.resolved));
+  resolvedWounds = computed(() => this.currentGroups().filter(w => w.resolved));
+  reopening = signal('');
 
   filteredAssessments = computed(() => {
     const q = this.search().toLowerCase().trim();
@@ -487,6 +499,11 @@ export class PatientAssessmentsPage implements OnInit {
     this.loading.set(true);
     this.errorMsg.set('');
 
+    this.woundRecordsSub?.unsubscribe();
+    this.woundRecordsSub = this.assessmentsSvc.listWoundRecords(patientId).subscribe({
+      next: records => this.woundRecords.set(records),
+      error: err => console.warn('[PatientAssessments] wound records unavailable', err),
+    });
     this.assessmentsSvc.listForPatient(patientId).subscribe({
       next: list => {
         this.assessments.set(list);
@@ -708,6 +725,10 @@ export class PatientAssessmentsPage implements OnInit {
   async reEvaluate(a: MobileAssessment) {
     const woundId = resolveWoundId(a as any);
     if (!woundId) return;
+    if (isLatestWoundResolved(a, woundId, this.woundRecords())) {
+      this.errorMsg.set(RESOLVED_WOUND_MESSAGE);
+      return;
+    }
     if (this.woundVisitId || this.appointmentId) {
       try {
         const existing = await this.assessmentsSvc.assessmentForVisit(this.patientId,woundId,
@@ -727,6 +748,24 @@ export class PatientAssessmentsPage implements OnInit {
       ['/tabs', 'skin-wound', this.patientId, 'assessments', 'new'],
       { queryParams: { ...this.visitQueryParams(), woundId, woundLabel } },
     );
+  }
+
+  /** Explicit reopening (recurrence or reopened wound) before a new reevaluation. */
+  async reopenWound(a: MobileAssessment): Promise<void> {
+    const woundId = resolveWoundId(a as any);
+    if (!woundId || this.reopening()) return;
+    const reason = window.prompt('Why is this resolved wound being reopened? (recurrence, reopened wound…)');
+    if (reason === null) return;
+    this.reopening.set(woundId);
+    this.errorMsg.set('');
+    try {
+      await this.assessmentsSvc.reopenResolvedWound(this.patientId, woundId, reason);
+      this.evvMessage.set('Wound reopened. It is back on the active list and can be reevaluated.');
+    } catch (error: any) {
+      this.errorMsg.set(error?.message || 'The wound could not be reopened. Please retry.');
+    } finally {
+      this.reopening.set('');
+    }
   }
 
   private encounterQueryParams(): Record<string, string> | undefined {
