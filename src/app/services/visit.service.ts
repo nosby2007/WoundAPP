@@ -198,12 +198,16 @@ export class VisitService {
           // manufacture another encounter or overwrite EVV evidence.
           return;
         }
+        // officeDocumentationState is deliberately NOT written here. A visit the
+        // office created ahead (follow-ups) already holds 'not_started', and the
+        // field-clinician rule path refuses any change to office fields: writing
+        // it turned every pre-created visit's check-in into permission-denied.
+        // The office derives "field in progress" from checkIn / fieldVisitState.
         transaction.update(visitRef, {
           appointmentId: scheduleId,
           checkIn: checkpoint,
           executionAuthority: 'woundapp',
           fieldVisitState: 'on_site',
-          officeDocumentationState: 'field_in_progress',
           ...(placeOfServiceCode(visit['placeOfService']) || !placeOfService ? {} : { placeOfService, placeOfServiceSource: 'scheduling' }),
           ...(visit['billingEntity'] || !billingEntity ? {} : { billingEntity }),
           performedByUid: user.uid,
