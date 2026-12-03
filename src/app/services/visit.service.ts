@@ -78,6 +78,19 @@ export interface LinkedVisitContext {
   clinicianRole?: string | null;
 }
 
+/**
+ * Billing attribution copied from a Schedule onto the visit shell: all three
+ * fields when the Schedule names a billing provider, none otherwise.
+ */
+export function billingAttribution(scheduled: Record<string, unknown>): Record<string, string> {
+  const uid = scheduled['billingProviderUid'];
+  if (typeof uid !== 'string' || !uid.trim()) return {};
+  const out: Record<string, string> = { billingProviderUid: uid };
+  if (typeof scheduled['billingProviderName'] === 'string') out['billingProviderName'] = scheduled['billingProviderName'] as string;
+  if (typeof scheduled['billingProviderNpi'] === 'string') out['billingProviderNpi'] = scheduled['billingProviderNpi'] as string;
+  return out;
+}
+
 @Injectable({ providedIn: 'root' })
 export class VisitService {
   private readonly location = inject(VisitLocationService);
@@ -229,11 +242,12 @@ export class VisitService {
           clinicianName: user.displayName ?? scheduled['assignedToName'] ?? null,
           clinicianRole: linked.clinicianRole ?? scheduled['assignedToRole'] ?? null,
           // Scheduler's billing attribution is independent of who performs
-          // the visit. Copy the source values when WoundAPP has to create the
-          // canonical visit shell at check-in.
-          billingProviderUid: scheduled['billingProviderUid'] ?? null,
-          billingProviderName: scheduled['billingProviderName'] ?? null,
-          billingProviderNpi: scheduled['billingProviderNpi'] ?? null,
+          // the visit. Copy it only when the Schedule has one: Firestore
+          // accepts a visit shell WITHOUT billing fields, but refuses null
+          // ones, so a Schedule with no billing provider blocked check-in
+          // ("Missing or insufficient permissions"). The office can attach
+          // the billing provider afterwards.
+          ...billingAttribution(scheduled),
           woundId: null,
           episodeId: null,
           placeOfService,
